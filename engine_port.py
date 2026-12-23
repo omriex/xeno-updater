@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 import re
 from collections import Counter
+from urllib.parse import urljoin
 
 XENO_MOD = r"""(function(){'use strict';const adblockStyle=document.createElement('style');adblockStyle.innerHTML=`
         #ad_300x250, #ad_728x90, #left_ad_160x600, #right_ad_160x600, #videoAdWrapper, .nitroAds, iframe[src*="xsolla"], iframe[src*="adscend"] {
@@ -370,16 +371,16 @@ if(xeno.keyShowWins&&k===xeno.keyShowWins){xeno.showWinsEnabled=!xeno.showWinsEn
 if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',buildGUI,{once:!0})}else{buildGUI()}})()"""
 
 def find_game_obj(src: str) -> tuple[str, str]:
-    """Finds the local variable name representing the mope.io global game object (e.g. `Ro`)."""
+    """Finds the local variable name representing the mope.io global game object (e.g. `Ro` or `$`)."""
     m = re.search(r'window\.([A-Za-z0-9_$]+)\s*=\s*\1[;,]', src)
     if m:
         return m.group(1), "Found via explicit window assignment (window.X = X)"
 
     patterns = [
-        (r'\b([A-Za-z0-9_$]+)\.network\.readyState\s*===', "network.readyState check"),
-        (r'\b([A-Za-z0-9_$]+)\.config\.s3PublicUrl', "config.s3PublicUrl access"),
-        (r'\b([A-Za-z0-9_$]+)\.audio\.play\(', "audio.play() call"),
-        (r'\b([A-Za-z0-9_$]+)\.player\s*&&', "player presence check")
+        (r'(?:^|[^A-Za-z0-9_$.])([A-Za-z0-9_$]+)\.network\.readyState\s*===', "network.readyState check"),
+        (r'(?:^|[^A-Za-z0-9_$.])([A-Za-z0-9_$]+)\.config\.s3PublicUrl', "config.s3PublicUrl access"),
+        (r'(?:^|[^A-Za-z0-9_$.])([A-Za-z0-9_$]+)\.audio\.play\(', "audio.play() call"),
+        (r'(?:^|[^A-Za-z0-9_$.])([A-Za-z0-9_$]+)\.player\s*&&', "player presence check")
     ]
     
     for p, desc in patterns:
@@ -390,14 +391,22 @@ def find_game_obj(src: str) -> tuple[str, str]:
             
     return "Ro", "Failed to detect structurally, using fallback 'Ro'"
 
-def fix_relative_imports(src: str, base_url: str = "https://mope.io/") -> tuple[str, int]:
+def fix_relative_imports(src: str, base_url: str = "https://mope.io/", root_url: str = "https://mope.io/") -> tuple[str, int]:
     """
-    Replaces relative imports like "./packages/XXX.js" 
-    with absolute URLs like "https://mope.io/packages/XXX.js".
-    Fixes the Vite dependency mapping arrays and ES6 import statements.
+    Replaces relative module imports like "./hePW80VL.js" or "../packages/XXX.js"
+    with absolute URLs resolved against base_url (e.g. "https://mope.io/c/"),
+    while keeping "./assets/..." rooted at root_url ("https://mope.io/").
     """
-    pattern = r'["\']\.\/([^"\']+)["\']'
-    new_src, count = re.subn(pattern, rf'"{base_url}\1"', src)
+    count = 0
+    def _repl(m: re.Match) -> str:
+        nonlocal count
+        rel = m.group(1)
+        target_base = root_url if rel.startswith("./assets/") else base_url
+        count += 1
+        return f'"{urljoin(target_base, rel)}"'
+
+    pattern = r'["\']((?:\.\.?\/)[^"\']+)["\']'
+    new_src = re.sub(pattern, _repl, src)
     return new_src, count
 
 def validate_js_syntax(file_path: Path) -> bool:
@@ -413,13 +422,13 @@ def validate_js_syntax(file_path: Path) -> bool:
     print("  Syntax validation passed successfully.")
     return True
 
-def inject(src: str) -> str:
+def inject(src: str, base_url: str = "https://mope.io/") -> str:
     """Injects the Xeno mod block into the mope.io source."""
     print("=== AUTO-DETECT REPORT ===")
     
-    src, import_count = fix_relative_imports(src)
+    src, import_count = fix_relative_imports(src, base_url=base_url)
     if import_count > 0:
-        print(f"  Vite relative imports: Patched {import_count} file paths to absolute URLs (https://mope.io/...).")
+        print(f"  Vite relative imports: Patched {import_count} file paths to absolute URLs ({base_url}...).")
     else:
         print("  Vite relative imports: No matching relative paths found. Backup: Assuming imports are already absolute.")
 
@@ -430,13 +439,23 @@ def inject(src: str) -> str:
     print("==========================")
 
     mod = XENO_MOD
-    if game_obj != "Ro":
+    if game_obj == "$":
+        # Avoid TDZ shadowing outer `var $` by resolving it via an argument to the IIFE
+        mod = mod.replace("(function(){'use strict';", "(function(_xg){'use strict';", 1)
+        mod = mod.replace(
+            "let $=(typeof Ro!=='undefined')?Ro:null;function getGame(){if(!$&&typeof Ro!=='undefined')$=Ro;return $}",
+            "let $=_xg();function getGame(){if(!$)$=_xg();return $}",
+            1,
+        )
+        mod = mod[:-4] + "})(()=>(typeof $!=='undefined'?$:null))"
+    elif game_obj != "Ro":
         mod = mod.replace("typeof Ro", f"typeof {game_obj}")
         mod = re.sub(r'\?\s*Ro\s*:\s*null', f'? {game_obj} : null', mod)
         mod = mod.replace("$=Ro;", f"$={game_obj};")
 
     mod_signature = "(function(){'use strict';const adblockStyle=document.createElement('style');"
-    last_idx = src.rfind(mod_signature)
+    mod_signature_xg = "(function(_xg){'use strict';const adblockStyle=document.createElement('style');"
+    last_idx = max(src.rfind(mod_signature), src.rfind(mod_signature_xg))
     
     if last_idx != -1 and last_idx > len(src) - 250000:
         print("  Idempotency check: Removing existing mod payload.")
@@ -448,10 +467,11 @@ def main():
     ap = argparse.ArgumentParser(description="Auto-port Xeno client into mope.io")
     ap.add_argument("script", help="path to new client .js")
     ap.add_argument("-o", "--output", help="output path (default: <name>_with_mod.js)")
+    ap.add_argument("--base-url", default="https://mope.io/", help="base URL of the client chunk for resolving relative imports")
     args = ap.parse_args()
 
     src = Path(args.script).read_text(encoding="utf-8", errors="ignore")
-    out = inject(src)
+    out = inject(src, base_url=args.base_url)
 
     if args.output:
         out_p = Path(args.output)
