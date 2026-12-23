@@ -82,29 +82,49 @@ def fetch_page(url: str) -> str:
 def extract_main_js_url(html: str, base_url: str) -> str | None:
     soup = BeautifulSoup(html, "html.parser")
     candidates = []
+    seen = set()
+
     for tag in soup.find_all("script", src=True):
         if tag.get("type") == "module":
             full = urljoin(base_url, tag["src"])
-            if full.endswith(".js"):
+            if full.endswith(".js") and full not in seen:
+                seen.add(full)
                 candidates.append(full)
-                
+
+    for tag in soup.find_all("link", href=True):
+        rels = tag.get("rel") or []
+        if isinstance(rels, str):
+            rels = [rels]
+        if "modulepreload" in rels:
+            full = urljoin(base_url, tag["href"])
+            if full.endswith(".js") and full not in seen:
+                seen.add(full)
+                candidates.append(full)
+
     if not candidates:
         return None
-        
+
+    # Prefer application chunks (e.g. /c/C7lLomsL.js) over third-party /packages/ vendor bundles
+    app_candidates = [u for u in candidates if "/packages/" not in urlparse(u).path]
+    pool = app_candidates or candidates
+
     best_url = None
     max_size = -1
-    
-    for url in candidates:
+
+    for url in pool:
         try:
             resp = requests.head(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
             size = int(resp.headers.get("Content-Length", 0))
+            if size <= 0:
+                resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+                size = len(resp.content)
             if size > max_size:
                 max_size = size
                 best_url = url
         except Exception:
             continue
-            
-    return best_url or candidates[0]
+
+    return best_url or pool[0]
 
 
 
@@ -130,7 +150,7 @@ def pick_client_file(out_dir: Path) -> Path | None:
     return best_cand or max(cands, key=lambda p: p.stat().st_size)
 
 
-def run_auto_port(out_dir: Path) -> Path | None:
+def run_auto_port(out_dir: Path, script_url: str | None = None) -> Path | None:
     if not AUTO_PORT_SCRIPT.exists():
         print(f"    [!] engine_port.py missing ({AUTO_PORT_SCRIPT}) - skipping auto patcher")
         return None
@@ -142,6 +162,8 @@ def run_auto_port(out_dir: Path) -> Path | None:
 
     tmp_out = out_dir / "_autoport_tmp.js"
     cmd = [sys.executable, str(AUTO_PORT_SCRIPT), str(client), "-o", str(tmp_out)]
+    if script_url:
+        cmd.extend(["--base-url", urljoin(script_url, ".")])
     print(f"    Auto-patching mope.io: {client.name}")
 
     env = os.environ.copy()
@@ -195,9 +217,9 @@ def run_auto_port(out_dir: Path) -> Path | None:
         return None
 
     shutil.move(str(tmp_out), str(client))
-    # js_filename is the original mope.io chunk name e.g. "CkocsJ3X.js"
-    js_filename = Path(client.parent.name + ".js")  # out_dir name is the stem of the original file
-    build_and_post_extension(client, str(js_filename))
+    # js_rel_path is the original mope.io chunk path e.g. "c/C7lLomsL.js"
+    js_rel_path = urlparse(script_url).path.lstrip("/") if script_url else (client.parent.name + ".js")
+    build_and_post_extension(client, js_rel_path)
     print(f"    Ready (xeno mod): {client} ({client.stat().st_size:,} bytes)")
     return client
 
@@ -308,7 +330,7 @@ def process_script(url: str) -> str | None:
         raw_js = out_dir / "deobfuscated.js"
         shutil.copyfile(tmp_file, raw_js)
 
-        modded = run_auto_port(out_dir)
+        modded = run_auto_port(out_dir, url)
         elapsed = time.time() - started
 
         files = sorted(p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*.js"))
