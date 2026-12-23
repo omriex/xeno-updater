@@ -1,0 +1,9 @@
+=== AUTO-DETECT REPORT ===
+  Vite relative imports: Patched 13 file paths to absolute URLs (https://mope.io/c/...).
+  Game Object:           '$' (Found via audio.play() call (frequency: 35))
+  OK all critical fields processed.
+==========================
+  Syntax validation passed successfully.
+
+Written: /home/runner/work/xeno-updater/xeno-updater/mope_scripts/C7lLomsL/_autoport_tmp.js
+Mod initialized. Hotkeys handled via GUI in-game.
